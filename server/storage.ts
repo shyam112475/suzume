@@ -15,8 +15,8 @@ const STATE_FILE = path.join(DATA_DIR, 'suzume_state.json');
 export const SANDBOX_ROOT = path.resolve(process.cwd(), 'workspace_sandbox');
 
 export const DEFAULT_SETTINGS: SuzumeSettings = {
-  wakeWord: 'Suzume',
-  activationMode: 'push_to_talk',
+  wakeWord: 'Hey Suzume',
+  activationMode: 'wake_word',
   autoSpeak: true,
   ttsProvider: 'gemini',
   ttsVoice: 'Kore',

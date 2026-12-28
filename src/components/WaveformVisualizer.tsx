@@ -57,23 +57,33 @@ export function WaveformVisualizer({
         analyser.getByteFrequencyData(dataArray);
       }
 
-      phase += isSpeaking ? 0.14 : isThinking ? 0.08 : isListening ? 0.06 : 0.025;
+      phase += isSpeaking ? 0.14 : isThinking ? 0.08 : isListening ? 0.07 : 0.025;
 
-      const activeColor = isListening
-        ? '#2563EB'
-        : isSpeaking
-          ? '#0D9488'
-          : isThinking
-            ? '#6366F1'
-            : mode === 'awaiting_approval'
-              ? '#D97706'
-              : mode === 'error'
-                ? '#DC2626'
-                : dark
-                  ? '#475569'
-                  : '#CBD5E1';
+      const grad = ctx.createLinearGradient(0, 0, width, 0);
+      if (isListening) {
+        grad.addColorStop(0, '#38BDF8');
+        grad.addColorStop(0.5, '#2563EB');
+        grad.addColorStop(1, '#38BDF8');
+      } else if (isSpeaking) {
+        grad.addColorStop(0, '#14B8A6');
+        grad.addColorStop(0.5, '#0D9488');
+        grad.addColorStop(1, '#2563EB');
+      } else if (isThinking) {
+        grad.addColorStop(0, '#6366F1');
+        grad.addColorStop(0.5, '#4F46E5');
+        grad.addColorStop(1, '#3B82F6');
+      } else if (mode === 'awaiting_approval') {
+        grad.addColorStop(0, '#D97706');
+        grad.addColorStop(1, '#F59E0B');
+      } else if (mode === 'error') {
+        grad.addColorStop(0, '#DC2626');
+        grad.addColorStop(1, '#EF4444');
+      } else {
+        grad.addColorStop(0, dark ? '#475569' : '#CBD5E1');
+        grad.addColorStop(1, dark ? '#475569' : '#CBD5E1');
+      }
 
-      ctx.fillStyle = activeColor;
+      ctx.fillStyle = grad;
 
       for (let i = 0; i < barCount; i++) {
         const normPos = i / (barCount - 1);
@@ -81,12 +91,13 @@ export function WaveformVisualizer({
         let ratio = 0.08;
 
         if (analyser && isListening) {
+          const distFromCenter = Math.abs(normPos - 0.5) * 2;
           const binIndex = Math.min(
             dataArray.length - 1,
-            Math.floor(normPos * (dataArray.length * 0.65))
+            Math.floor(distFromCenter * (dataArray.length * 0.6))
           );
           const sample = dataArray[binIndex] / 255;
-          ratio = Math.max(0.08, sample * 0.92 * (0.45 + 0.55 * envelope));
+          ratio = Math.max(0.08, sample * 0.96 * (0.42 + 0.58 * envelope));
         } else if (isSpeaking) {
           const wave =
             Math.abs(Math.sin(phase * 1.4 + i * 0.42)) * 0.55 +
@@ -96,14 +107,13 @@ export function WaveformVisualizer({
           const sweep = (Math.sin(phase * 1.8 - i * 0.35) + 1) / 2;
           ratio = Math.max(0.08, (0.15 + sweep * 0.45) * envelope);
         } else if (isListening) {
-          // Fallback gentle breathing bar when browser mic stream analyser is unavailable
           const wave = (Math.sin(phase * 1.6 + i * 0.35) + 1) / 2;
           ratio = Math.max(0.09, (0.18 + wave * 0.45) * envelope);
         } else {
           ratio = 0.08 + 0.06 * envelope;
         }
 
-        const barHeight = Math.max(3, ratio * (height * 0.82));
+        const barHeight = Math.max(3, ratio * (height * 0.86));
         const x = i * (barWidth + gap);
         const y = centerY - barHeight / 2;
 

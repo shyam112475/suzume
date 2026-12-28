@@ -69,11 +69,17 @@ class WindowsAutomationService:
                 break
 
         if not executable and sys.platform == "win32":
-            cmd = ["powershell", "-NoProfile", "-Command", f'Start-Process "{app_name}"']
-            if target_path:
-                cmd[-1] += f' -ArgumentList "{target_path}"'
-            subprocess.Popen(cmd)
-            return f"Launched {app_name} via Windows shell."
+            if key not in ALLOWED_APPS:
+                return f"Application '{app_name}' is not in ALLOWED_APPS. Refusing arbitrary shell launch."
+            safe_exe = candidates[0]
+            try:
+                if target_path:
+                    subprocess.Popen([safe_exe, target_path], close_fds=True)
+                else:
+                    subprocess.Popen([safe_exe], close_fds=True)
+                return f"Launched {app_name} ({safe_exe}) on Windows."
+            except OSError as exc:
+                return f"Could not launch {safe_exe}: {exc}"
 
         if not executable:
             return f"Application '{app_name}' was not found on PATH."

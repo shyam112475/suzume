@@ -12,15 +12,11 @@ import {
   Minimize2,
   Moon,
   Package,
-  Pause,
-  Play,
   Send,
   Settings,
   ShieldAlert,
-  Square,
   Sun,
   Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -35,7 +31,7 @@ import {
   SandboxView,
   SettingsView,
 } from './components/Views';
-import { WaveformVisualizer } from './components/WaveformVisualizer';
+import { VoiceListenerStage, type WakeState } from './components/VoiceListenerStage';
 import type {
   ActiveNavSection,
   AgentTaskRun,
@@ -77,8 +73,8 @@ interface SpeechRecognitionResultEvent {
 }
 
 const DEFAULT_SETTINGS: SuzumeSettings = {
-  wakeWord: 'Suzume',
-  activationMode: 'push_to_talk',
+  wakeWord: 'Hey Suzume',
+  activationMode: 'wake_word',
   autoSpeak: true,
   ttsProvider: 'gemini',
   ttsVoice: 'Kore',
@@ -141,6 +137,91 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+function matchWakePhrase(
+  spoken: string,
+  configuredWakeWord: string
+): { matched: boolean; remainder: string } {
+  const cleaned = spoken.trim();
+  const wakeTarget = configuredWakeWord.trim().toLowerCase().replace(/[^a-z0-9\s]/g, '');
+
+  const candidates = new Set<string>([
+    'hey suzume',
+    'hi suzume',
+    'okay suzume',
+    'ok suzume',
+    'hey suzumi',
+    'hey suzu me',
+    'hey susume',
+    'hey suzumy',
+    'hey suzuma',
+    'hey sue zume',
+    'hey sume',
+    'suzume',
+    'suzumi',
+  ]);
+  if (wakeTarget) {
+    candidates.add(wakeTarget);
+    if (!wakeTarget.startsWith('hey ')) {
+      candidates.add(`hey ${wakeTarget}`);
+    }
+  }
+
+  // Prefer longest phrase match first so "hey suzume" strips cleanly
+  const ordered = Array.from(candidates).sort((a, b) => b.length - a.length);
+  const lower = cleaned.toLowerCase();
+
+  for (const phrase of ordered) {
+    const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    const regex = new RegExp(`\\b${escaped}\\b[,.:!?\\s]*`, 'i');
+    const match = regex.exec(lower);
+    if (match) {
+      const remainder = cleaned.slice(match.index + match[0].length).replace(/^[,.\s]+/, '').trim();
+      return { matched: true, remainder };
+    }
+  }
+
+  return { matched: false, remainder: '' };
+}
+
+function playWakeChime(): void {
+  try {
+    const AudioCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtor) return;
+    const ctx = new AudioCtor();
+    const now = ctx.currentTime;
+
+    const osc1 = ctx.createOscillator();
+    const gain1 = ctx.createGain();
+    osc1.type = 'sine';
+    osc1.frequency.setValueAtTime(523.25, now); // C5
+    gain1.gain.setValueAtTime(0.001, now);
+    gain1.gain.exponentialRampToValueAtTime(0.09, now + 0.02);
+    gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    osc1.connect(gain1).connect(ctx.destination);
+    osc1.start(now);
+    osc1.stop(now + 0.18);
+
+    const osc2 = ctx.createOscillator();
+    const gain2 = ctx.createGain();
+    osc2.type = 'sine';
+    osc2.frequency.setValueAtTime(783.99, now + 0.09); // G5
+    gain2.gain.setValueAtTime(0.001, now + 0.09);
+    gain2.gain.exponentialRampToValueAtTime(0.08, now + 0.11);
+    gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+    osc2.connect(gain2).connect(ctx.destination);
+    osc2.start(now + 0.09);
+    osc2.stop(now + 0.3);
+
+    window.setTimeout(() => {
+      void ctx.close().catch(() => undefined);
+    }, 400);
+  } catch {
+    // ignore chime error if audio context is unavailable
+  }
+}
+
 function statusPillText(status: ToolActionRecord['status']): string {
   switch (status) {
     case 'completed':
@@ -190,6 +271,9 @@ export default function App() {
   const [packageFiles, setPackageFiles] = useState<DesktopPackageFile[]>([]);
 
   const [mode, setMode] = useState<AssistantMode>('idle');
+  const [wakeState, setWakeState] = useState<WakeState>('standby');
+  const [micArmed, setMicArmed] = useState(false);
+  const [micBlockedHint, setMicBlockedHint] = useState(false);
   const [transcriptPreview, setTranscriptPreview] = useState('');
   const [draft, setDraft] = useState('');
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -208,7 +292,46 @@ export default function App() {
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const keepListeningRef = useRef(false);
   const pausedRef = useRef(false);
+  const wakeStateRef = useRef<WakeState>('standby');
+  const modeRef = useRef<AssistantMode>('idle');
+  const awakeTimeoutRef = useRef<number | null>(null);
+  const autoArmedRef = useRef(false);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    wakeStateRef.current = wakeState;
+  }, [wakeState]);
+
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
+
+  const clearAwakeTimeout = useCallback(() => {
+    if (awakeTimeoutRef.current !== null) {
+      window.clearTimeout(awakeTimeoutRef.current);
+      awakeTimeoutRef.current = null;
+    }
+  }, []);
+
+  const enterStandby = useCallback(() => {
+    clearAwakeTimeout();
+    wakeStateRef.current = 'standby';
+    setWakeState('standby');
+    setTranscriptPreview('');
+  }, [clearAwakeTimeout]);
+
+  const enterAwake = useCallback(() => {
+    clearAwakeTimeout();
+    playWakeChime();
+    wakeStateRef.current = 'awake';
+    setWakeState('awake');
+    setTranscriptPreview('');
+    awakeTimeoutRef.current = window.setTimeout(() => {
+      if (keepListeningRef.current && settings.activationMode === 'wake_word') {
+        enterStandby();
+      }
+    }, 9000);
+  }, [clearAwakeTimeout, enterStandby, settings.activationMode]);
 
   const isDark = settings.theme === 'dark';
 
@@ -295,7 +418,7 @@ export default function App() {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
-    setMode((prev) => (prev === 'speaking' ? 'idle' : prev));
+    setMode((prev) => (prev === 'speaking' ? (keepListeningRef.current ? 'listening' : 'idle') : prev));
   }, []);
 
   // Speak text using Gemini 3.8 Flash Lite TTS or browser fallback
@@ -321,11 +444,16 @@ export default function App() {
             activeAudioRef.current = audio;
             audio.onended = () => {
               activeAudioRef.current = null;
-              setMode((prev) => (prev === 'speaking' ? 'idle' : prev));
+              setMode((prev) =>
+                prev === 'speaking' ? (keepListeningRef.current ? 'listening' : 'idle') : prev
+              );
+              if (keepListeningRef.current && cfg.activationMode === 'wake_word') {
+                enterStandby();
+              }
             };
             audio.onerror = () => {
               activeAudioRef.current = null;
-              setMode('idle');
+              setMode(keepListeningRef.current ? 'listening' : 'idle');
             };
             await audio.play();
             return;
@@ -338,20 +466,31 @@ export default function App() {
       if ('speechSynthesis' in window) {
         const utterance = new SpeechSynthesisUtterance(clean);
         utterance.rate = 1.02;
-        utterance.onend = () => setMode((prev) => (prev === 'speaking' ? 'idle' : prev));
-        utterance.onerror = () => setMode('idle');
+        utterance.onend = () => {
+          setMode((prev) =>
+            prev === 'speaking' ? (keepListeningRef.current ? 'listening' : 'idle') : prev
+          );
+          if (keepListeningRef.current && cfg.activationMode === 'wake_word') {
+            enterStandby();
+          }
+        };
+        utterance.onerror = () => setMode(keepListeningRef.current ? 'listening' : 'idle');
         window.speechSynthesis.speak(utterance);
       } else {
-        setMode('idle');
+        setMode(keepListeningRef.current ? 'listening' : 'idle');
       }
     },
-    [settings, stopSpeaking]
+    [enterStandby, settings, stopSpeaking]
   );
 
   // Stop microphone streams & recognizers
   const teardownAudio = useCallback(() => {
+    clearAwakeTimeout();
     keepListeningRef.current = false;
     pausedRef.current = false;
+    setMicArmed(false);
+    wakeStateRef.current = 'standby';
+    setWakeState('standby');
 
     if (recognitionRef.current) {
       try {
@@ -383,7 +522,7 @@ export default function App() {
 
     analyserRef.current = null;
     setAnalyserNode(null);
-  }, []);
+  }, [clearAwakeTimeout]);
 
   useEffect(() => {
     return () => {
@@ -495,132 +634,223 @@ export default function App() {
 
         if (settings.autoSpeak && data.assistantMessage?.text) {
           await speakText(data.assistantMessage.text);
+        } else if (hasNewApproval) {
+          setMode('awaiting_approval');
+        } else if (keepListeningRef.current) {
+          setMode('listening');
+          if (settings.activationMode === 'wake_word') enterStandby();
         } else {
-          setMode(hasNewApproval ? 'awaiting_approval' : 'idle');
+          setMode('idle');
         }
       } catch {
         setStatusNotice('Connection error while reaching the local Suzume server.');
         setMode('error');
       }
     },
-    [settings.autoSpeak, speakText, stopSpeaking, teardownAudio]
+    [enterStandby, settings.activationMode, settings.autoSpeak, speakText, stopSpeaking, teardownAudio]
   );
 
   // Start real microphone listening (SpeechRecognition + MediaRecorder fallback)
-  const startListening = useCallback(async () => {
-    stopSpeaking();
-    setStatusNotice(null);
-    setTranscriptPreview('');
+  const startListening = useCallback(
+    async (options?: { silentFail?: boolean; overrideMode?: SuzumeSettings['activationMode'] }) => {
+      const effectiveMode = options?.overrideMode ?? settings.activationMode;
+      stopSpeaking();
+      setStatusNotice(null);
+      setTranscriptPreview('');
 
-    // Initialize Web Audio analyser for live waveform
-    try {
-      if (navigator.mediaDevices?.getUserMedia) {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        streamRef.current = stream;
-        const ctx = new AudioContext();
-        const source = ctx.createMediaStreamSource(stream);
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 128;
-        analyser.smoothingTimeConstant = 0.78;
-        source.connect(analyser);
-        audioCtxRef.current = ctx;
-        analyserRef.current = analyser;
-        setAnalyserNode(analyser);
+      // Initialize Web Audio analyser for live reactive orb waveform
+      try {
+        if (!streamRef.current && navigator.mediaDevices?.getUserMedia) {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+          streamRef.current = stream;
+          const ctx = new AudioContext();
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          analyser.smoothingTimeConstant = 0.8;
+          source.connect(analyser);
+          audioCtxRef.current = ctx;
+          analyserRef.current = analyser;
+          setAnalyserNode(analyser);
+        }
+        setMicBlockedHint(false);
+      } catch {
+        setMicBlockedHint(true);
+        setMicArmed(false);
+        if (!options?.silentFail) {
+          setStatusNotice(
+            'Microphone access was denied or is unavailable. Click the orb after allowing mic permission, or type below.'
+          );
+          setMode('error');
+        }
+        return;
       }
-    } catch {
-      setStatusNotice('Microphone access was denied or is unavailable. You can still type commands below.');
-      setMode('error');
-      return;
-    }
 
-    const RecognitionCtor = getSpeechRecognitionCtor();
-    keepListeningRef.current = settings.activationMode !== 'push_to_talk';
-    pausedRef.current = false;
-    setMode('listening');
+      const RecognitionCtor = getSpeechRecognitionCtor();
+      keepListeningRef.current = effectiveMode !== 'push_to_talk';
+      pausedRef.current = false;
+      setMicArmed(true);
 
-    if (RecognitionCtor) {
-      const recognition = new RecognitionCtor();
-      recognition.continuous = settings.activationMode !== 'push_to_talk';
-      recognition.interimResults = true;
-      recognition.lang = 'en-US';
+      if (effectiveMode === 'wake_word') {
+        wakeStateRef.current = 'standby';
+        setWakeState('standby');
+      } else {
+        wakeStateRef.current = 'manual';
+        setWakeState('manual');
+      }
 
-      recognition.onresult = (event) => {
-        if (pausedRef.current) return;
-        let interim = '';
-        let finalChunk = '';
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const item = event.results[i];
-          if (item.isFinal) {
-            finalChunk += item[0].transcript;
-          } else {
-            interim += item[0].transcript;
+      setMode('listening');
+
+      if (RecognitionCtor) {
+        if (recognitionRef.current) {
+          try {
+            recognitionRef.current.abort();
+          } catch {
+            // ignore
           }
+          recognitionRef.current = null;
         }
-        setTranscriptPreview((finalChunk || interim).trim());
 
-        if (finalChunk.trim()) {
-          const spoken = finalChunk.trim();
-          const wakeLower = settings.wakeWord.trim().toLowerCase();
+        const recognition = new RecognitionCtor();
+        recognition.continuous = effectiveMode !== 'push_to_talk';
+        recognition.interimResults = true;
+        recognition.lang = 'en-US';
 
-          if (settings.activationMode === 'wake_word' && wakeLower) {
-            const idx = spoken.toLowerCase().indexOf(wakeLower);
-            if (idx === -1) {
-              setTranscriptPreview(`Waiting for "${settings.wakeWord}"... heard: ${spoken}`);
-              return;
-            }
-            const stripped = spoken.slice(idx + wakeLower.length).replace(/^[,.\s]+/, '').trim();
-            if (!stripped) {
-              setTranscriptPreview(`Wake word detected. Listening for command...`);
-              return;
-            }
-            if (settings.activationMode === 'wake_word') {
-              void submitCommand(stripped, 'voice');
-              return;
+        recognition.onresult = (event) => {
+          if (pausedRef.current) return;
+
+          let interim = '';
+          let finalChunk = '';
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const item = event.results[i];
+            if (item.isFinal) {
+              finalChunk += item[0].transcript;
+            } else {
+              interim += item[0].transcript;
             }
           }
 
-          if (settings.activationMode === 'push_to_talk') {
+          const combined = (finalChunk || interim).trim();
+
+          // Ignore Suzume's own speech echo except direct interruption words
+          if (modeRef.current === 'speaking') {
+            const lowerCheck = combined.toLowerCase();
+            if (lowerCheck.includes('stop') || lowerCheck.includes('quiet') || lowerCheck.includes('interrupt')) {
+              stopSpeaking();
+              setTranscriptPreview('');
+            }
+            return;
+          }
+
+          // Instant interim wake-word trigger while in standby
+          if (effectiveMode === 'wake_word' && wakeStateRef.current === 'standby') {
+            const interimCheck = matchWakePhrase(combined, settings.wakeWord);
+            if (interimCheck.matched) {
+              if (!finalChunk.trim()) {
+                // Heard "Hey Suzume" mid-utterance — wake the orb immediately with chime
+                enterAwake();
+                if (interimCheck.remainder) {
+                  setTranscriptPreview(interimCheck.remainder);
+                }
+                return;
+              }
+
+              // Final utterance includes wake word
+              if (interimCheck.remainder) {
+                playWakeChime();
+                enterStandby();
+                void submitCommand(interimCheck.remainder, 'voice');
+              } else {
+                enterAwake();
+              }
+              return;
+            }
+
+            // Quietly display faint heard snippet without nagging
+            setTranscriptPreview('');
+            return;
+          }
+
+          // Awake or continuous/push-to-talk mode: stream live words
+          setTranscriptPreview(combined);
+
+          if (effectiveMode === 'wake_word' && wakeStateRef.current === 'awake' && combined) {
+            clearAwakeTimeout();
+            awakeTimeoutRef.current = window.setTimeout(() => {
+              if (keepListeningRef.current && effectiveMode === 'wake_word') {
+                enterStandby();
+              }
+            }, 9000);
+          }
+
+          if (finalChunk.trim()) {
+            const spoken = finalChunk.trim();
+            if (effectiveMode === 'wake_word') {
+              // Strip repeated "Hey Suzume" if user said it again while already awake
+              const stripped = matchWakePhrase(spoken, settings.wakeWord);
+              const commandText = stripped.matched ? stripped.remainder : spoken;
+              if (!commandText) {
+                enterAwake();
+                return;
+              }
+              enterStandby();
+              void submitCommand(commandText, 'voice');
+              return;
+            }
+
+            if (effectiveMode === 'push_to_talk') {
+              teardownAudio();
+            }
+            void submitCommand(spoken, 'voice');
+          }
+        };
+
+        recognition.onerror = (event) => {
+          if (event.error === 'not-allowed' || event.error === 'audio-capture') {
+            setMicBlockedHint(true);
+            setStatusNotice('Microphone permission blocked in browser settings.');
             teardownAudio();
+            setMode('error');
+          } else if (event.error !== 'aborted' && event.error !== 'no-speech') {
+            setStatusNotice(`Voice recognition notice: ${event.error}`);
           }
-          void submitCommand(spoken, 'voice');
-        }
-      };
+        };
 
-      recognition.onerror = (event) => {
-        if (event.error === 'not-allowed' || event.error === 'audio-capture') {
-          setStatusNotice('Microphone permission blocked in browser settings.');
+        recognition.onend = () => {
+          if (keepListeningRef.current && !pausedRef.current) {
+            window.setTimeout(() => {
+              if (keepListeningRef.current && !pausedRef.current && recognitionRef.current === recognition) {
+                try {
+                  recognition.start();
+                } catch {
+                  // ignore restart race
+                }
+              }
+            }, 180);
+          } else if (!pausedRef.current) {
+            teardownAudio();
+            setMode((prev) => (prev === 'listening' ? 'idle' : prev));
+          }
+        };
+
+        recognitionRef.current = recognition;
+        try {
+          recognition.start();
+        } catch {
+          setStatusNotice('Could not start speech recognition.');
           teardownAudio();
           setMode('error');
-        } else if (event.error !== 'aborted' && event.error !== 'no-speech') {
-          setStatusNotice(`Voice recognition notice: ${event.error}`);
         }
-      };
-
-      recognition.onend = () => {
-        if (keepListeningRef.current && !pausedRef.current) {
-          try {
-            recognition.start();
-          } catch {
-            // ignore restart race
-          }
-        } else if (!pausedRef.current) {
-          teardownAudio();
-          setMode((prev) => (prev === 'listening' ? 'idle' : prev));
-        }
-      };
-
-      recognitionRef.current = recognition;
-      try {
-        recognition.start();
-      } catch {
-        setStatusNotice('Could not start speech recognition.');
-        teardownAudio();
-        setMode('error');
+        return;
       }
-      return;
-    }
 
-    // Fallback: record real audio blob and transcribe via server Gemini 3.5 Transcribe
+      // Fallback: record real audio blob and transcribe via server Gemini 3.5 Transcribe
     if (streamRef.current && typeof MediaRecorder !== 'undefined') {
       recordedChunksRef.current = [];
       const recorder = new MediaRecorder(streamRef.current);
@@ -662,7 +892,25 @@ export default function App() {
       recorder.start();
       setTranscriptPreview('Recording audio — press Stop when finished speaking.');
     }
-  }, [settings.activationMode, settings.wakeWord, stopSpeaking, submitCommand, teardownAudio]);
+  }, [
+    clearAwakeTimeout,
+    enterAwake,
+    enterStandby,
+    settings.activationMode,
+    settings.wakeWord,
+    stopSpeaking,
+    submitCommand,
+    teardownAudio,
+  ]);
+
+  // Automatically arm hands-free "Hey Suzume" wake listener on load
+  useEffect(() => {
+    if (loading || autoArmedRef.current) return;
+    if (settings.activationMode === 'wake_word') {
+      autoArmedRef.current = true;
+      void startListening({ silentFail: true });
+    }
+  }, [loading, settings.activationMode, startListening]);
 
   const stopListening = useCallback(() => {
     const recorderActive = mediaRecorderRef.current?.state === 'recording';
@@ -689,12 +937,27 @@ export default function App() {
   }, [teardownAudio]);
 
   const toggleListen = useCallback(() => {
-    if (mode === 'listening' || mode === 'paused') {
+    if (micArmed || mode === 'listening' || mode === 'paused') {
       stopListening();
     } else {
       void startListening();
     }
-  }, [mode, startListening, stopListening]);
+  }, [micArmed, mode, startListening, stopListening]);
+
+  const handleOrbClick = useCallback(() => {
+    if (mode === 'speaking') {
+      stopSpeaking();
+      if (settings.activationMode === 'wake_word' && keepListeningRef.current) {
+        enterAwake();
+      }
+      return;
+    }
+    if (mode === 'listening' && settings.activationMode === 'wake_word' && wakeState === 'standby') {
+      enterAwake();
+      return;
+    }
+    toggleListen();
+  }, [enterAwake, mode, settings.activationMode, stopSpeaking, toggleListen, wakeState]);
 
   const togglePause = useCallback(() => {
     if (mode === 'listening') {
@@ -927,9 +1190,12 @@ export default function App() {
   const modeLabel = useMemo(() => {
     switch (mode) {
       case 'listening':
-        return settings.activationMode === 'wake_word'
-          ? `Listening for "${settings.wakeWord}"`
-          : 'Listening';
+        if (settings.activationMode === 'wake_word') {
+          return wakeState === 'awake'
+            ? "Awake — listening..."
+            : `Say "${settings.wakeWord}"`;
+        }
+        return 'Listening';
       case 'paused':
         return 'Paused';
       case 'thinking':
@@ -943,7 +1209,7 @@ export default function App() {
       default:
         return 'Ready';
     }
-  }, [mode, settings.activationMode, settings.wakeWord]);
+  }, [mode, settings.activationMode, settings.wakeWord, wakeState]);
 
   const latestReply = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -1116,91 +1382,37 @@ export default function App() {
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                 {/* Primary Conversation & Voice Column */}
                 <div className="lg:col-span-8 space-y-5">
-                  {/* Voice Control Surface */}
-                  <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121826] p-6 space-y-5">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-                          Voice Console
-                        </h2>
-                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                          {modeLabel} · {settings.activationMode.replace(/_/g, ' ')} · Wake word "{settings.wakeWord}"
-                        </p>
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={toggleListen}
-                          className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold transition-colors whitespace-nowrap ${
-                            mode === 'listening'
-                              ? 'bg-red-600 hover:bg-red-700 text-white'
-                              : 'bg-blue-600 hover:bg-blue-700 text-white'
-                          }`}
-                        >
-                          {mode === 'listening' ? (
-                            <>
-                              <Square className="w-3.5 h-3.5 fill-current" />
-                              Stop listening
-                            </>
-                          ) : (
-                            <>
-                              <Mic className="w-4 h-4" />
-                              Start listening
-                            </>
-                          )}
-                        </button>
-
-                        {(mode === 'listening' || mode === 'paused') ? (
-                          <button
-                            type="button"
-                            onClick={togglePause}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-                          >
-                            {mode === 'paused' ? (
-                              <>
-                                <Play className="w-3.5 h-3.5" />
-                                Resume
-                              </>
-                            ) : (
-                              <>
-                                <Pause className="w-3.5 h-3.5" />
-                                Pause
-                              </>
-                            )}
-                          </button>
-                        ) : null}
-
-                        {mode === 'speaking' ? (
-                          <button
-                            type="button"
-                            onClick={stopSpeaking}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
-                          >
-                            <VolumeX className="w-3.5 h-3.5" />
-                            Interrupt
-                          </button>
-                        ) : null}
-                      </div>
-                    </div>
-
-                    <div className="rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-200/80 dark:border-slate-800 px-4 py-3">
-                      <WaveformVisualizer
-                        mode={mode}
-                        analyser={analyserNode}
-                        dark={isDark}
-                      />
-                      {transcriptPreview ? (
-                        <p className="mt-2 text-xs text-slate-700 dark:text-slate-200 font-medium">
-                          {transcriptPreview}
-                        </p>
-                      ) : (
-                        <p className="mt-1.5 text-xs text-slate-400">
-                          Speak naturally — try "Suzume, create a folder named TestProject on my desktop" or say "stop" to interrupt.
-                        </p>
-                      )}
-                    </div>
-                  </section>
+                  {/* Real-Time Animated Voice Listener Stage */}
+                  <VoiceListenerStage
+                    mode={mode}
+                    wakeState={wakeState}
+                    wakePhrase={settings.wakeWord || 'Hey Suzume'}
+                    activationMode={settings.activationMode}
+                    analyser={analyserNode}
+                    transcriptPreview={transcriptPreview}
+                    autoSpeak={settings.autoSpeak}
+                    micArmed={micArmed}
+                    micBlockedHint={micBlockedHint}
+                    dark={isDark}
+                    onOrbClick={handleOrbClick}
+                    onToggleArm={toggleListen}
+                    onWakeManually={enterAwake}
+                    onPauseResume={togglePause}
+                    onStopSpeaking={stopSpeaking}
+                    onToggleAutoSpeak={() =>
+                      void handleSaveSettings({ autoSpeak: !settings.autoSpeak })
+                    }
+                    onSwitchMode={(nextMode) => {
+                      void handleSaveSettings({ activationMode: nextMode });
+                      if (nextMode === 'wake_word') {
+                        void startListening({ overrideMode: 'wake_word' });
+                      } else if (nextMode === 'continuous') {
+                        void startListening({ overrideMode: 'continuous' });
+                      } else {
+                        stopListening();
+                      }
+                    }}
+                  />
 
                   {/* Conversation Stream */}
                   <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121826] flex flex-col overflow-hidden">
@@ -1383,7 +1595,7 @@ export default function App() {
                   {/* Quick Voice Commands */}
                   <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121826] p-5 space-y-3">
                     <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      Try a Phase 1 command
+                      Try saying "{settings.wakeWord || 'Hey Suzume'}, ..."
                     </h3>
                     <div className="space-y-1.5">
                       {QUICK_COMMANDS.map((cmd) => (
@@ -1500,12 +1712,14 @@ export default function App() {
         <FloatingAssistant
           mode={mode}
           modeLabel={modeLabel}
+          wakeState={wakeState}
           analyser={analyserNode}
           latestReply={latestReply}
           transcriptPreview={transcriptPreview}
           pendingCount={pendingApprovals.length}
           dark={isDark}
           onStartStop={toggleListen}
+          onWakeManually={enterAwake}
           onPauseResume={togglePause}
           onStopSpeaking={stopSpeaking}
           onSubmitCommand={(text) => void submitCommand(text, 'text')}

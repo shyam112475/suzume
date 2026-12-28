@@ -1,4 +1,4 @@
-import { execSync } from 'child_process';
+import { execSync, spawn } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -906,9 +906,48 @@ export function executeToolAction(
       case 'open_application': {
         const appName = String(args.app_name ?? '').trim();
         const targetPath = args.target_path ? String(args.target_path).trim() : '';
+        const winAppMap: Record<string, string> = {
+          notepad: 'notepad.exe',
+          calculator: 'calc.exe',
+          calc: 'calc.exe',
+          explorer: 'explorer.exe',
+          'file explorer': 'explorer.exe',
+          chrome: 'chrome.exe',
+          'google chrome': 'chrome.exe',
+          edge: 'msedge.exe',
+          'microsoft edge': 'msedge.exe',
+          terminal: 'wt.exe',
+          'windows terminal': 'wt.exe',
+          powershell: 'powershell.exe',
+          'vs code': 'code.cmd',
+          vscode: 'code.cmd',
+          'visual studio': 'devenv.exe',
+        };
+        const resolvedExe = winAppMap[appName.toLowerCase()];
+
+        if (process.platform === 'win32') {
+          if (!resolvedExe) {
+            return {
+              status: 'failed',
+              result: `Application "${appName}" is not in the local allowlist. Add it or use the Python backend.`,
+            };
+          }
+          const launchArgs = targetPath ? [targetPath] : [];
+          const child = spawn(resolvedExe, launchArgs, {
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: false,
+          });
+          child.unref();
+          return {
+            status: 'completed',
+            result: `Launched ${appName} (${resolvedExe})${targetPath ? ` with "${targetPath}"` : ''} on Windows.`,
+          };
+        }
+
         return {
           status: 'queued_windows',
-          result: `Prepared Windows launch for ${appName}${targetPath ? ` (${targetPath})` : ''}. Hint: ${settings.projectRootHint}.`,
+          result: `Cannot open "${appName}" from the cloud Linux web preview — browsers cannot launch apps on your Windows PC. Run Suzume locally on Windows 11 (from your Desktop Package or GitHub clone) so it launches ${resolvedExe ?? appName} directly.`,
         };
       }
       case 'close_application':

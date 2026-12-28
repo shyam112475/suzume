@@ -6,12 +6,14 @@ import { WaveformVisualizer } from './WaveformVisualizer';
 interface FloatingAssistantProps {
   mode: AssistantMode;
   modeLabel: string;
+  wakeState?: 'standby' | 'awake' | 'manual';
   analyser: AnalyserNode | null;
   latestReply: string;
   transcriptPreview: string;
   pendingCount: number;
   dark: boolean;
   onStartStop: () => void;
+  onWakeManually?: () => void;
   onPauseResume: () => void;
   onStopSpeaking: () => void;
   onSubmitCommand: (text: string) => void;
@@ -22,12 +24,14 @@ interface FloatingAssistantProps {
 export function FloatingAssistant({
   mode,
   modeLabel,
+  wakeState,
   analyser,
   latestReply,
   transcriptPreview,
   pendingCount,
   dark,
   onStartStop,
+  onWakeManually,
   onPauseResume,
   onStopSpeaking,
   onSubmitCommand,
@@ -118,6 +122,15 @@ export function FloatingAssistant({
               </>
             )}
           </button>
+          {isListening && wakeState === 'standby' && onWakeManually ? (
+            <button
+              type="button"
+              onClick={onWakeManually}
+              className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+            >
+              Wake
+            </button>
+          ) : null}
           {(isListening || isPaused) ? (
             <button
               type="button"
