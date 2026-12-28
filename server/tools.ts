@@ -440,10 +440,13 @@ export function listHostProcesses(limit = 20): ProcessEntry[] {
   }
 }
 
-export function getSystemSnapshot(): SystemSnapshot {
-  ensureDirectories();
-  const totalGb = Number((os.totalmem() / 1024 ** 3).toFixed(2));
-  const freeGb = Number((os.freemem() / 1024 ** 3).toFixed(2));
+let cachedEnvTools: { data: SystemSnapshot['environmentTools']; expiresAt: number } | null = null;
+
+function readEnvironmentToolsCached(): SystemSnapshot['environmentTools'] {
+  const now = Date.now();
+  if (cachedEnvTools && cachedEnvTools.expiresAt > now) {
+    return cachedEnvTools.data;
+  }
   const pythonVer = safeReadVersion('python3 --version || python --version', 'Not detected');
   const pipVer = safeReadVersion('pip3 --version || pip --version', '');
   const nodeVer = safeReadVersion('node -v', process.version);
@@ -451,25 +454,35 @@ export function getSystemSnapshot(): SystemSnapshot {
   const gitVer = safeReadVersion('git --version', 'Not detected');
   const dotnetVer = safeReadVersion('dotnet --version', 'Not installed');
 
+  const data: SystemSnapshot['environmentTools'] = {
+    python: pythonVer,
+    node: nodeVer,
+    npm: npmVer,
+    git: gitVer,
+    dotnet: dotnetVer,
+    pipAvailable: Boolean(pipVer),
+  };
+  cachedEnvTools = { data, expiresAt: now + 5 * 60_000 };
+  return data;
+}
+
+export function getSystemSnapshot(): SystemSnapshot {
+  ensureDirectories();
+  const totalGb = Number((os.totalmem() / 1024 ** 3).toFixed(2));
+  const freeGb = Number((os.freemem() / 1024 ** 3).toFixed(2));
+
   return {
     platform: `${os.platform()} ${os.release()}`,
     arch: os.arch(),
     hostname: os.hostname(),
-    nodeVersion: nodeVer,
+    nodeVersion: process.version,
     cpus: os.cpus().length,
     totalMemoryGb: totalGb,
     freeMemoryGb: freeGb,
     uptimeHours: Number((os.uptime() / 3600).toFixed(2)),
     sandboxRoot: 'workspace_sandbox',
     sandboxFiles: listSandboxEntries(),
-    environmentTools: {
-      python: pythonVer,
-      node: nodeVer,
-      npm: npmVer,
-      git: gitVer,
-      dotnet: dotnetVer,
-      pipAvailable: Boolean(pipVer),
-    },
+    environmentTools: readEnvironmentToolsCached(),
     runningMode: process.platform === 'win32' ? 'windows-local' : 'web-sandbox',
   };
 }

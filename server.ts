@@ -664,6 +664,90 @@ app.post('/api/command', async (req, res) => {
   };
   state = appendMessage(state, userMessage);
 
+  // Fast-path for simple unambiguous app launch commands (runs in milliseconds locally)
+  const instantOpenMatch = /^(?:hey\s+suzume[,.\s]+|suzume[,.\s]+)?(?:please\s+)?(?:open|launch|start)\s+(notepad|calculator|calc|explorer|file explorer|chrome|google chrome|edge|microsoft edge|terminal|windows terminal|powershell|vs code|vscode|visual studio)\.?$/i.exec(prompt);
+  if (instantOpenMatch) {
+    const rawApp = instantOpenMatch[1].trim();
+    const args = { app_name: rawApp };
+    const classification = classifyToolAction('open_application', args, state.settings.requireApproval);
+    const assistantMsgId = makeId('msg-a');
+    const actionId = makeId('act');
+
+    if (classification.requiresApproval) {
+      const pendingRecord: PendingApprovalAction = {
+        id: actionId,
+        callId: makeId('call'),
+        toolName: 'open_application',
+        arguments: args,
+        riskLevel: classification.riskLevel,
+        summary: classification.summary,
+        windowsCommand: classification.windowsCommand,
+        status: 'awaiting_approval',
+        result: 'Paused waiting for explicit user approval before executing.',
+        createdAt: new Date().toISOString(),
+        messageId: assistantMsgId,
+        userPrompt: prompt,
+      };
+      const assistantMessage: ConversationMessage = {
+        id: assistantMsgId,
+        role: 'assistant',
+        text: `Please approve "${classification.summary}" before I run it.`,
+        source: 'text',
+        timestamp: new Date().toISOString(),
+        actions: [pendingRecord],
+      };
+      state = appendMessage(state, assistantMessage);
+      state = appendToolHistory(state, [pendingRecord]);
+      state = { ...state, pendingApprovals: [pendingRecord, ...state.pendingApprovals] };
+      saveState(state);
+      res.json({
+        userMessage,
+        assistantMessage,
+        pendingApprovals: state.pendingApprovals,
+        commandHistory: state.commandHistory,
+        systemSnapshot: getSystemSnapshot(),
+      });
+      return;
+    }
+
+    const outcome = executeToolAction('open_application', args, state.settings);
+    const record: ToolActionRecord = {
+      id: actionId,
+      callId: makeId('call'),
+      toolName: 'open_application',
+      arguments: args,
+      riskLevel: classification.riskLevel,
+      summary: classification.summary,
+      windowsCommand: classification.windowsCommand,
+      status: outcome.status,
+      result: outcome.result,
+      createdAt: new Date().toISOString(),
+      resolvedAt: new Date().toISOString(),
+    };
+    const replyText =
+      outcome.status === 'completed'
+        ? `Opened ${rawApp}.`
+        : outcome.result;
+    const assistantMessage: ConversationMessage = {
+      id: assistantMsgId,
+      role: 'assistant',
+      text: replyText,
+      source: 'text',
+      timestamp: new Date().toISOString(),
+      actions: [record],
+    };
+    state = appendMessage(state, assistantMessage);
+    state = appendToolHistory(state, [record]);
+    res.json({
+      userMessage,
+      assistantMessage,
+      pendingApprovals: state.pendingApprovals,
+      commandHistory: state.commandHistory,
+      systemSnapshot: getSystemSnapshot(),
+    });
+    return;
+  }
+
   // Build concise recent conversation context so follow-ups work naturally
   const recentHistory = state.messages
     .slice(-8, -1)
@@ -697,6 +781,16 @@ app.post('/api/command', async (req, res) => {
     const assistantMsgId = makeId('msg-a');
 
     if (functionCalls.length > 0) {
+      const DIRECT_TOOLS = new Set([
+        'open_application',
+        'close_application',
+        'open_website',
+        'take_screenshot',
+        'keyboard_mouse_action',
+        'run_powershell_command',
+        'save_memory',
+      ]);
+
       const resultSteps = functionCalls.map((call) => {
         const args = (call.arguments ?? {}) as Record<string, unknown>;
         const classification = classifyToolAction(
@@ -758,22 +852,44 @@ app.post('/api/command', async (req, res) => {
         };
       });
 
-      // Stateless continuation preserving turn 1 steps & thought signatures
-      const interaction2 = await ai.interactions.create({
-        model,
-        input: [
-          { type: 'user_input', content: [{ type: 'text', text: contextualPrompt }] },
-          ...(interaction1.steps ?? []),
-          ...resultSteps,
-        ],
-        system_instruction: systemInstruction,
-        tools: SUZUME_PHASE2_TOOLS,
-        generation_config: { thinking_level: 'low' },
-        store: false,
+      const needsAiSummary = functionCalls.some((call) => {
+        const args = (call.arguments ?? {}) as Record<string, unknown>;
+        const isDirectWrite =
+          call.name === 'manage_file_or_folder' &&
+          (args.operation === 'create_folder' || args.operation === 'write_file' || args.operation === 'delete_entry');
+        const wasApproval = actions.some((a) => a.callId === call.id && a.status === 'awaiting_approval');
+        return !wasApproval && !DIRECT_TOOLS.has(call.name) && !isDirectWrite;
       });
 
-      const replyText =
-        (interaction2.output_text ?? '').trim() ||
+      let replyText = '';
+      if (needsAiSummary) {
+        // Stateless continuation preserving turn 1 steps & thought signatures
+        const interaction2 = await ai.interactions.create({
+          model,
+          input: [
+            { type: 'user_input', content: [{ type: 'text', text: contextualPrompt }] },
+            ...(interaction1.steps ?? []),
+            ...resultSteps,
+          ],
+          system_instruction: systemInstruction,
+          tools: SUZUME_PHASE2_TOOLS,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+        });
+        replyText = (interaction2.output_text ?? '').trim();
+      } else {
+        // Fast direct response without extra LLM round-trip
+        replyText = actions
+          .map((a) =>
+            a.status === 'awaiting_approval'
+              ? `Approval needed: ${a.summary}.`
+              : a.result || a.summary
+          )
+          .join(' ');
+      }
+
+      replyText =
+        replyText ||
         (newPending.length > 0
           ? `I prepared ${newPending.length} action(s) that require your approval before proceeding.`
           : 'Done.');
