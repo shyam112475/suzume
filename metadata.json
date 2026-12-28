@@ -1,0 +1,6 @@
+{
+  "name": "Suzume",
+  "description": "AI-powered Windows desktop voice assistant — Phase 1 Foundation with live voice control, AI tool calling, permission approvals, and Windows 11 Python backend.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

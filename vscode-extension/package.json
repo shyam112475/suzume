@@ -1,0 +1,37 @@
+{
+  "name": "suzume-vscode",
+  "displayName": "Suzume AI Coding Bridge",
+  "description": "Connects Visual Studio Code to the local Suzume AI assistant for selection-aware explanations, native diff previews, approved edits, diagnostics, and terminal tasks.",
+  "version": "0.3.0",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": ["Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "suzume.syncContext",
+        "title": "Suzume: Sync Active Workspace & Selection"
+      },
+      {
+        "command": "suzume.proposeEdit",
+        "title": "Suzume: Propose Code Edit with Diff Preview"
+      },
+      {
+        "command": "suzume.sendDiagnostics",
+        "title": "Suzume: Send Workspace Diagnostics"
+      }
+    ]
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.6.0"
+  }
+}
